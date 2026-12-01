@@ -43,18 +43,103 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
-def _replace_text(value: Any, pattern: str, replacement: str, flags: str = "") -> Any:
-    regex_flags = re.I if "i" in flags.casefold() else 0
+# A "*" modification applies to these entry arrays only, matching 5etools.
+COPY_ENTRY_PROPS = (
+    "action", "bonus", "reaction", "trait", "legendary", "mythic", "variant", "spellcasting",
+    "actionHeader", "bonusHeader", "reactionHeader", "legendaryHeader", "mythicHeader",
+)
+DEFAULT_REPLACE_TXT_PROPS = (None, "entries", "headerEntries", "footerEntries")
+
+
+def _split_by_tags(text: str) -> list[str]:
+    """Split text into plain runs and complete, possibly nested, {@...} tags."""
+    parts: list[str] = []
+    start = depth = index = 0
+    while index < len(text):
+        if text.startswith("{@", index):
+            if depth == 0 and index > start:
+                parts.append(text[start:index])
+                start = index
+            depth += 1
+            index += 2
+            continue
+        if text[index] == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                parts.append(text[start:index + 1])
+                start = index + 1
+        index += 1
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
+def _js_replacement(template: str) -> Callable[[re.Match[str]], str]:
+    """Expand JavaScript replacement patterns such as $1, $& and $$."""
+    def expand(match: re.Match[str]) -> str:
+        def token(found: re.Match[str]) -> str:
+            value = found.group(1)
+            if value == "$":
+                return "$"
+            if value == "&":
+                return match.group(0)
+            group = int(value)
+            if 0 < group <= match.re.groups:
+                return match.group(group) or ""
+            return found.group(0)
+
+        return re.sub(r"\$(\$|&|\d{1,2})", token, template)
+
+    return expand
+
+
+def _replace_text(
+    value: Any, regex: re.Pattern[str], expand: Callable[[re.Match[str]], str], tag_insensitive: bool,
+) -> Any:
     if isinstance(value, str):
-        return re.sub(pattern, lambda _: replacement, value, flags=regex_flags)
+        if tag_insensitive:
+            return regex.sub(expand, value)
+        # Like 5etools, leave tag contents alone so references such as
+        # {@spell ...} and {@creature ...} still name the original target.
+        return "".join(
+            part if part.startswith("{@") else regex.sub(expand, part)
+            for part in _split_by_tags(value)
+        )
     if isinstance(value, list):
-        return [_replace_text(item, pattern, replacement, flags) for item in value]
+        return [_replace_text(item, regex, expand, tag_insensitive) for item in value]
     if isinstance(value, dict):
         return {
-            key: _replace_text(item, pattern, replacement, flags)
+            key: _replace_text(item, regex, expand, tag_insensitive)
             for key, item in value.items()
         }
     return value
+
+
+def _apply_replace_txt(target: dict[str, Any], prop: str, mod: dict[str, Any]) -> None:
+    """Apply a 5etools replaceTxt to entry text, not to entry names or other stats."""
+    entries = target.get(prop)
+    if not isinstance(entries, list):
+        return
+    flags = re.I if "i" in str(mod.get("flags", "")).casefold() else 0
+    regex = re.compile(str(mod.get("replace", "")), flags)
+    expand = _js_replacement(str(mod.get("with", "")))
+    tag_insensitive = bool(mod.get("tagInsensitive"))
+    props = mod.get("props")
+    if props is None:
+        props = DEFAULT_REPLACE_TXT_PROPS
+    if None in props:
+        entries = [
+            _replace_text(entry, regex, expand, tag_insensitive)
+            if isinstance(entry, str) else entry
+            for entry in entries
+        ]
+        target[prop] = entries
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in props:
+            if key is not None and entry.get(key):
+                entry[key] = _replace_text(entry[key], regex, expand, tag_insensitive)
 
 
 def _entry_name_matches(entry: Any, expected: str) -> bool:
@@ -92,7 +177,11 @@ def _apply_array_mod(target: dict[str, Any], prop: str, mod: dict[str, Any]) -> 
 
 
 def _apply_copy_mods(target: dict[str, Any], mods: dict[str, Any]) -> None:
-    for prop, raw_mods in mods.items():
+    # 5etools applies property-specific mods first, then "_", then "*". A
+    # "*" text replacement must not rename an entry before a replaceArr finds it.
+    tail = ("_", "*")
+    ordered = sorted(mods.items(), key=lambda item: tail.index(item[0]) if item[0] in tail else -1)
+    for prop, raw_mods in ordered:
         for mod in _as_list(raw_mods):
             if mod == "remove":
                 target.pop(prop, None)
@@ -101,14 +190,8 @@ def _apply_copy_mods(target: dict[str, Any], mods: dict[str, Any]) -> None:
                 raise FiveEToolsError(f"Unsupported 5etools copy modification: {mod!r}.")
             mode = mod.get("mode")
             if mode == "replaceTxt":
-                keys = list(target) if prop == "*" else [prop]
-                for key in keys:
-                    if key in {"name", "source", "page", "_copy"} or key not in target:
-                        continue
-                    target[key] = _replace_text(
-                        target[key], str(mod.get("replace", "")),
-                        str(mod.get("with", "")), str(mod.get("flags", "")),
-                    )
+                for key in COPY_ENTRY_PROPS if prop == "*" else (prop,):
+                    _apply_replace_txt(target, key, mod)
                 continue
             if mode == "setProp" and prop == "_":
                 nested_prop = str(mod.get("prop", ""))

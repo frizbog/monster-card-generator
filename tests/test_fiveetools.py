@@ -93,6 +93,87 @@ class FiveEToolsTests(unittest.TestCase):
             minisheet.source_note, "Generated from 5etools bestiary data (CoS)."
         )
 
+    def test_wildcard_text_replacement_runs_after_array_mods(self):
+        sword = creature("Flying Sword")
+        sword["action"] = [{
+            "name": "Longsword",
+            "entries": ["The sword slashes. {@h}5 ({@damage 1d8 + 1}) slashing damage."],
+        }]
+        dagger = {
+            "name": "Flying Dagger",
+            "source": "BGDIA",
+            "_copy": {
+                "name": "Flying Sword",
+                "source": "MM",
+                "_mod": {
+                    "*": {"mode": "replaceTxt", "replace": "sword", "with": "dagger"},
+                    "action": {
+                        "mode": "replaceArr",
+                        "replace": "Longsword",
+                        "items": {
+                            "name": "Dagger",
+                            "entries": ["The sword stabs. {@h}3 ({@damage 1d4 + 1}) piercing damage."],
+                        },
+                    },
+                },
+            },
+        }
+        fake = Fake5eTools({
+            "index.json": {"BGDIA": "bestiary-bgdia.json", "MM": "bestiary-mm.json"},
+            "bestiary-bgdia.json": {"monster": [dagger]},
+            "bestiary-mm.json": {"monster": [sword]},
+        })
+        source = FiveEToolsBestiary(sources=["BGDIA", "MM"], fetch_json=fake)
+
+        minisheet = monster_to_minisheet(source.monster("Flying Dagger"))
+
+        self.assertEqual(minisheet.blocks[0].title, "Dagger:")
+        self.assertEqual(
+            minisheet.blocks[0].text, "The dagger stabs. Hit: 3 (1d4 + 1) piercing damage.",
+        )
+
+    def test_wildcard_text_replacement_only_changes_entry_text(self):
+        orc = creature("Orc")
+        orc["type"] = {"type": "humanoid", "tags": ["orc"]}
+        orc["languages"] = ["Orc"]
+        orc["trait"] = [{
+            "name": "Orcish Fury",
+            "entries": ["The orc moves toward an {@creature orc} ally. Its war cry is loud."],
+        }]
+        giant = {
+            "name": "Young Hill Giant",
+            "source": "TftYP",
+            "_copy": {
+                "name": "Orc",
+                "source": "MM",
+                "_mod": {
+                    "*": [
+                        {"mode": "replaceTxt", "replace": "orc", "with": "giant", "flags": "i"},
+                        {"mode": "replaceTxt", "replace": "(^| )war", "with": "$1battle"},
+                        {"mode": "replaceTxt", "replace": "Fury", "with": "Rage", "props": ["name"]},
+                    ],
+                },
+            },
+        }
+        fake = Fake5eTools({
+            "index.json": {"TftYP": "bestiary-tftyp.json", "MM": "bestiary-mm.json"},
+            "bestiary-tftyp.json": {"monster": [giant]},
+            "bestiary-mm.json": {"monster": [orc]},
+        })
+        source = FiveEToolsBestiary(sources=["TftYP", "MM"], fetch_json=fake)
+
+        minisheet = monster_to_minisheet(source.monster("Young Hill Giant"))
+
+        # Type tags, languages, and entry names are not entry text.
+        self.assertEqual(minisheet.subtitle, "Medium Humanoid (Orc), Lawful Good")
+        self.assertIn("Languages: Orc", minisheet.quick_facts)
+        self.assertEqual(minisheet.blocks[0].title, "Orcish Rage:")
+        # Tag contents keep naming their target, and $1 keeps the captured space.
+        self.assertEqual(
+            minisheet.blocks[0].text,
+            "The giant moves toward an orc ally. Its battle cry is loud.",
+        )
+
     def test_local_srd_remains_authoritative(self):
         payloads = self.payloads()
         payloads["bestiary-mm.json"]["monster"][0]["hp"]["average"] = 99
